@@ -9,12 +9,12 @@ import (
 	"hash/crc32"
 	"net"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-kit/log/level"
 	"github.com/metallb/frr-k8s/internal/logging"
+	"github.com/metallb/frr-k8s/internal/reloader"
 )
 
 type ConfigHandler interface {
@@ -31,6 +31,23 @@ type Status struct {
 	updateTime       string
 	Current          string
 	LastReloadResult string
+	// ProbeTime is when this status was last verified by the poll loop
+	// (the freshness half of the bounded proof; see reloader.Status).
+	ProbeTime time.Time
+	// AppliedRevisions is the content of the reloader's
+	// applied-revisions file: the exact source identities (namespace,
+	// name, UID, generation) whose configuration frr-reload.py fully
+	// applied, extracted from the immutable input snapshot the reload
+	// consumed (written only on reload success). nil until the first
+	// revision-stamped successful reload (the boot state).
+	AppliedRevisions map[string]reloader.SourceRef
+	// Valid is the current-proof signal: true only while the input stamp
+	// of the last successfully applied snapshot equals the stamp of the
+	// currently published input. Any new publish - even one that leaves
+	// every source identity unchanged - withdraws current proof until
+	// that exact input is applied, so pending, failed, interrupted and
+	// restarted applies never advertise current proof.
+	Valid bool
 }
 
 type FRR struct {
@@ -38,6 +55,7 @@ type FRR struct {
 	Status           Status
 	onStatusChanged  StatusChanged
 	fallbackRouterID string
+	lastHeartbeat    time.Time
 	sync.Mutex
 }
 
@@ -133,19 +151,52 @@ func (f *FRR) pollStatus(ctx context.Context) {
 				status, err := fetchStatus()
 				if err != nil {
 					// This doesn't mean the reload failed, but
-					// that we were not able to fetch the status
+					// that we were not able to fetch the status.
+					// The current-proof state is unknowable: withdraw
+					// current proof while keeping the last-known
+					// diagnostic status and identities as history, so
+					// a monitoring gap can never look like proof.
+					// ProbeTime is deliberately not refreshed: the
+					// published evidence keeps aging so a reader sees
+					// the writer going quiet as unknown, not valid.
 					level.Error(l).Log("op", "fetch status", "error", err)
+					nextValid, changed := reloader.ExportOnFetchError(f.Status.Valid)
+					f.Lock()
+					f.Status.Valid = nextValid
+					f.Unlock()
+					if changed && f.onStatusChanged != nil {
+						f.onStatusChanged()
+					}
 					break
 				}
-				if status.updateTime == f.Status.updateTime {
+				// This poll verified the published state: stamp the
+				// freshness half of the bounded proof.
+				status.ProbeTime = time.Now()
+				// Export whenever anything visible changed, or whenever
+				// the freshness heartbeat is due. Skipping only when
+				// BOTH the reload timestamp and the current-proof
+				// validity are unchanged AND no heartbeat is due closes
+				// two gaps at once: a new published input arriving
+				// before .status changes must withdraw proof (that poll
+				// computes Valid=false and must not be skipped), and a
+				// quiet pipeline must keep refreshing ProbeTime so a
+				// silent writer is detectable. In steady state this
+				// bounds status publication to one heartbeat per
+				// interval per node.
+				f.Lock()
+				heartbeatDue := reloader.HeartbeatDue(f.lastHeartbeat, status.ProbeTime)
+				f.Unlock()
+				if !heartbeatDue &&
+					!reloader.ShouldExport(f.Status.updateTime, status.updateTime, f.Status.Valid, status.Valid) {
 					break
 				}
-				if status.LastReloadResult != ReloadSuccess {
+				if status.updateTime != f.Status.updateTime && status.LastReloadResult != ReloadSuccess {
 					level.Error(l).Log("op", "fetch status", "lastReloadResult", "failed")
 					f.reloadConfig <- reloadEvent{useOld: true}
 				}
 				f.Lock()
 				f.Status = status
+				f.lastHeartbeat = status.ProbeTime
 				f.Unlock()
 				if f.onStatusChanged != nil {
 					f.onStatusChanged()
@@ -161,45 +212,30 @@ const (
 	statusFileName    = "/etc/frr_reloader/.status"
 	runningConfig     = "/etc/frr_reloader/running-config"
 	lastAppliedResult = "/etc/frr_reloader/last-error"
+	appliedRevisions  = "/etc/frr_reloader/applied-revisions"
 )
 
+// fetchStatus assembles the externally visible status through the
+// shared, testable reloader.ReadStatus (same logic the harness exercises
+// via TestReadStatusFromEnv): diagnostics and history from the reloader's
+// files, plus the current-proof signal comparing the published input's
+// stamp with the stamp of the input the last successful reload consumed.
 func fetchStatus() (Status, error) {
-	timeStamp, status, err := readLastReloadResult()
+	st, err := reloader.ReadStatus(reloader.Files{
+		Status:           statusFileName,
+		LastError:        lastAppliedResult,
+		RunningConfig:    runningConfig,
+		AppliedRevisions: appliedRevisions,
+		PublishedConfig:  configFileName,
+	})
 	if err != nil {
-		return Status{}, fmt.Errorf("failed to read status file: %w", err)
+		return Status{}, err
 	}
-
-	res := Status{
-		updateTime: timeStamp,
-	}
-
-	bytes, err := os.ReadFile(lastAppliedResult)
-	if err != nil && !os.IsNotExist(err) {
-		return Status{}, fmt.Errorf("failed to read last error file: %w", err)
-	}
-	res.LastReloadResult = string(bytes)
-	if !strings.Contains(status, "failure") {
-		res.LastReloadResult = ReloadSuccess
-	}
-
-	bytes, err = os.ReadFile(runningConfig)
-	if err != nil && !os.IsNotExist(err) {
-		return Status{}, fmt.Errorf("failed to read running config file: %w", err)
-	}
-	res.Current = string(bytes)
-
-	return res, nil
-}
-
-func readLastReloadResult() (string, string, error) {
-	bytes, err := os.ReadFile(statusFileName)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to read status file: %w", err)
-	}
-
-	lastReloadStatus := strings.Fields(string(bytes))
-	if len(lastReloadStatus) != 2 {
-		return "", "", fmt.Errorf("invalid status file format: %s", string(bytes))
-	}
-	return lastReloadStatus[0], lastReloadStatus[1], nil
+	return Status{
+		updateTime:       st.UpdateTime,
+		Current:          st.Current,
+		LastReloadResult: st.LastReloadResult,
+		AppliedRevisions: st.AppliedRevisions,
+		Valid:            st.Valid,
+	}, nil
 }

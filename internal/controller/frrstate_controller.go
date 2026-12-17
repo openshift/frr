@@ -20,6 +20,7 @@ import (
 	"context"
 	"reflect"
 	"regexp"
+	"sort"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -36,6 +37,7 @@ import (
 	frrk8sv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
 	"github.com/metallb/frr-k8s/internal/frr"
 	"github.com/metallb/frr-k8s/internal/logging"
+	"github.com/metallb/frr-k8s/internal/reloader"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -99,10 +101,23 @@ func (r *FRRStateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	frrStatus := r.FRRStatus.GetStatus()
 
+	// Assemble the published status: the applied identities and the
+	// current-proof signal are only meaningful - and only asserted -
+	// while the applied input IS the currently published one. During a
+	// pending, failed, interrupted or restarted apply the last successful
+	// apply's identities remain in the advertisement as history with
+	// CurrentProofValid=false, so a stale match can never masquerade as
+	// current proof (for example when only another source's revision
+	// changed). ProbeTime carries the bounded freshness: readers treat
+	// evidence older than reloader.MaxProbeAge as unknown, so a silent
+	// writer never leaves a permanently-valid proof behind.
 	newStatus := frrk8sv1beta1.FRRNodeStateStatus{
 		RunningConfig:        cleanPasswords(frrStatus.Current),
 		LastReloadResult:     cleanPasswords(frrStatus.LastReloadResult),
 		LastConversionResult: r.ConversionResult.ConversionResult(),
+		AppliedRevisions:     appliedRevisionsFrom(frrStatus.AppliedRevisions),
+		CurrentProofValid:    frrStatus.Valid,
+		ProbeTime:            metav1.NewTime(frrStatus.ProbeTime),
 	}
 	if reflect.DeepEqual(state.Status, newStatus) { // Do nothing
 		return ctrl.Result{}, nil
@@ -117,6 +132,32 @@ func (r *FRRStateReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	level.Debug(l).Log("controller", "FRRStateReconciler", "updated nodestate", dumpResource(state))
 
 	return ctrl.Result{}, nil
+}
+
+// appliedRevisionsFrom converts the reloader's applied-identity map into
+// the CR status list, sorted by namespace/name so the serialized status
+// is deterministic (map iteration order is not). Non-secret by
+// construction: namespace, name, object UID and generation only.
+func appliedRevisionsFrom(sources map[string]reloader.SourceRef) []frrk8sv1beta1.AppliedRevisionStatus {
+	if len(sources) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(sources))
+	for key := range sources {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]frrk8sv1beta1.AppliedRevisionStatus, 0, len(keys))
+	for _, key := range keys {
+		ref := sources[key]
+		out = append(out, frrk8sv1beta1.AppliedRevisionStatus{
+			Namespace:  ref.Namespace,
+			Name:       ref.Name,
+			UID:        ref.UID,
+			Generation: ref.Generation,
+		})
+	}
+	return out
 }
 
 // SetupWithManager sets up the controller with the Manager.

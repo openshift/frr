@@ -16,8 +16,22 @@ reload_frr() {
 
   kill_sleep
 
+  # Snapshot the reload input ONCE, under the lock the writer respects
+  # via its atomic rename-publish: both the syntax check and the reload
+  # consume this same immutable copy, so the stamp and identities
+  # embedded in its header identify exactly the configuration that is
+  # applied. The published file is never edited in place, so the copy is
+  # always complete. A failed copy fails CLOSED: no reload runs, the
+  # failure is reported (driving the controller's retry), and the
+  # advertisement keeps its previous - now provably stale - stamp.
+  if ! cat "$FILE_TO_RELOAD" > "$SNAPSHOT" 2>/dev/null; then
+    echo "Failed to snapshot the reload input: failing closed"
+    echo -n "$(date +%s) failure"  > "$STATUSFILE"
+    return
+  fi
+
   echo "Checking the configuration file syntax"
-  if ! python3 /usr/lib/frr/frr-reload.py --test --stdout "$FILE_TO_RELOAD" >"$LAST_ERROR_FILE" 2>&1 | sed 's/password.*/password <retracted>/g'; then
+  if ! python3 /usr/lib/frr/frr-reload.py --test --stdout "$SNAPSHOT" >"$LAST_ERROR_FILE" 2>&1 | sed 's/password.*/password <retracted>/g'; then
     echo "Syntax error spotted: aborting.. $SECONDS seconds"
     cat "$LAST_ERROR_FILE" | sed 's/password.*/password <retracted>/g'
     echo -n "$(date +%s) failure"  > "$STATUSFILE"
@@ -26,7 +40,7 @@ reload_frr() {
   fi
 
   echo "Applying the configuration file"
-  if ! python3 /usr/lib/frr/frr-reload.py --reload --overwrite --stdout "$FILE_TO_RELOAD" 2>&1 | sed 's/password.*/password <retracted>/g'; then
+  if ! python3 /usr/lib/frr/frr-reload.py --reload --overwrite --stdout "$SNAPSHOT" 2>&1 | sed 's/password.*/password <retracted>/g'; then
     echo "Failed to fully apply configuration file $SECONDS seconds"
     echo -n "$(date +%s) failure"  > "$STATUSFILE"
     save_status
@@ -36,6 +50,17 @@ reload_frr() {
   save_status
   echo "" > $LAST_ERROR_FILE
   echo "FRR reloaded successfully! $SECONDS seconds"
+  # Only a fully successful reload of the snapshot updates the applied
+  # advertisement, and it records BOTH the input stamp and the source
+  # identities of the exact snapshot the reload consumed. Failures,
+  # interruptions and pending reloads keep the previous advertisement,
+  # whose stamp no longer matches the published input - so the current
+  # proof is unavailable, never falsely current. The advertisement is
+  # written BEFORE the .status success line: the status poll keys its
+  # change detection on .status, so a poll that sees the new .status is
+  # always guaranteed to also read the new advertisement, never a torn
+  # pair.
+  grep '^! frrk8s-input \|^! frrk8s-revision ' "$SNAPSHOT" | sed 's/^! //' > "$APPLIED_REVISIONS" || true
   echo -n "$(date +%s) success"  > "$STATUSFILE"
 } 200<"$LOCKFILE"
 
@@ -51,6 +76,7 @@ kill_sleep() {
 clean_files() {
   rm -f "$PIDFILE"
   rm -f "$LOCKFILE"
+  rm -f "$SNAPSHOT"
 }
 
 trap cleanup SIGTERM SIGINT
@@ -65,11 +91,31 @@ RUNNING_CONFIG="$SHARED_VOLUME/running-config" # the configuration frr is curren
 LOCKFILE="$SHARED_VOLUME/lock"
 STATUSFILE="$SHARED_VOLUME/.status" # the result of the last reload (fail / success)
 LAST_ERROR_FILE="$SHARED_VOLUME/last-error" # the error in case the last reload failed
+SNAPSHOT="$SHARED_VOLUME/reload-input.conf" # the immutable input copy both the syntax check and the reload consume
+APPLIED_REVISIONS="$SHARED_VOLUME/applied-revisions" # the source identities embedded in the input the last successful reload applied
 
 clean_files
 echo "PID is: $$, writing to $PIDFILE"
 printf "$$" > "$PIDFILE"
 touch "$LOCKFILE"
+
+# Restart reconciliation: if the published input is not the one the
+# advertisement says was applied (we died between a successful reload
+# and recording it, or a previous apply never completed), the current
+# proof is broken. Reapply the published input once to restore it. A
+# missing published input is the boot state - nothing to reconcile.
+if [ -f "$FILE_TO_RELOAD" ]; then
+  # The advertisement stores the stamp WITHOUT the "! " comment marker
+  # (the save path strips it), so both sides are compared in that
+  # stripped form. Only a non-empty published stamp equal to the applied
+  # one skips the reapply: absent or unstamped inputs stay fail-closed.
+  published_stamp="$(grep '^! frrk8s-input ' "$FILE_TO_RELOAD" | head -1 | sed 's/^! //')"
+  applied_stamp="$(grep '^frrk8s-input ' "$APPLIED_REVISIONS" 2>/dev/null | head -1)"
+  if [ -z "$published_stamp" ] || [ "$published_stamp" != "$applied_stamp" ]; then
+    echo "Applied input does not match the published input: reconciling"
+    reload_frr &
+  fi
+fi
 
 while true
 do

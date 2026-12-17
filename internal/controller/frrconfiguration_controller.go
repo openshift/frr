@@ -42,6 +42,7 @@ import (
 	frrk8sv1beta1 "github.com/metallb/frr-k8s/api/v1beta1"
 	"github.com/metallb/frr-k8s/internal/frr"
 	"github.com/metallb/frr-k8s/internal/logging"
+	"github.com/metallb/frr-k8s/internal/reloader"
 )
 
 const ConversionSuccess = "success"
@@ -166,6 +167,14 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, nil
 	}
 
+	// Stamp the exact object identity of each contributing
+	// FRRConfiguration (namespace/name, UID, generation) onto the config:
+	// the identity is embedded in the reload input and flows with it
+	// through the debouncer, so the reloader can prove which object
+	// revision a successful reload applied. The UID disambiguates
+	// delete-and-recreate with the same name and generation.
+	config.Sources = sourcesFor(cfgs)
+
 	frrDump := ""
 	if l.GetLogLevel().IsAllOrDebug() {
 		frrDump = dumpFRRConfig(config)
@@ -185,6 +194,29 @@ func (r *FRRConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	configStale.Set(0)
 
 	return ctrl.Result{}, nil
+}
+
+// sourcesFor maps each FRRConfiguration that contributes to this node's
+// config (keyed namespace/name) to its exact object identity. The identity
+// is non-secret and uniquely identifies the spec revision that produced
+// the config: comparing it with the current object proves apply-currency.
+// An empty result (boot, or no FRRConfiguration matching the node) stays
+// distinct from any revision.
+func sourcesFor(cfgs []frrk8sv1beta1.FRRConfiguration) map[string]reloader.SourceRef {
+	if len(cfgs) == 0 {
+		return nil
+	}
+	sources := make(map[string]reloader.SourceRef, len(cfgs))
+	for i := range cfgs {
+		ref := reloader.SourceRef{
+			Namespace:  cfgs[i].Namespace,
+			Name:       cfgs[i].Name,
+			UID:        string(cfgs[i].UID),
+			Generation: cfgs[i].Generation,
+		}
+		sources[ref.Key()] = ref
+	}
+	return sources
 }
 
 // applyEmptyConfig generates and applies an empty FRR configuration with the specified log level.

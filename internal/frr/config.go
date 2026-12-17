@@ -8,6 +8,7 @@ import (
 	"embed"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
@@ -24,6 +25,7 @@ import (
 	"github.com/metallb/frr-k8s/internal/community"
 	"github.com/metallb/frr-k8s/internal/ipfamily"
 	"github.com/metallb/frr-k8s/internal/logging"
+	"github.com/metallb/frr-k8s/internal/reloader"
 	"k8s.io/apimachinery/pkg/util/sets"
 )
 
@@ -40,6 +42,15 @@ type Config struct {
 	Routers     []*RouterConfig
 	BFDProfiles []BFDProfile
 	ExtraConfig string
+	// Sources maps each FRRConfiguration that contributed to this config
+	// (keyed namespace/name) to its exact object identity - namespace,
+	// name, UID and generation. The UID disambiguates delete-and-recreate
+	// with the same name and generation. The identity is embedded as
+	// comment lines inside the single reload input file, so the config
+	// and its revisions are one atomically published unit; nil when no
+	// FRRConfiguration applies (boot or empty config), which stays
+	// distinct from any revision.
+	Sources map[string]reloader.SourceRef
 }
 
 type reloadEvent struct {
@@ -356,9 +367,30 @@ func templateConfig(data interface{}) (string, error) {
 }
 
 // writeConfigFile writes the FRR configuration file (represented as a string)
-// to 'filename'.
+// to 'filename'. The write is atomic - a temp file in the same directory is
+// renamed into place - so a concurrent reload reads either the previous or
+// the new complete input, never a torn file. The published file embeds the
+// source revision identities, making it the single atomically published unit
+// for config and revisions alike.
 func writeConfig(config string, filename string) error {
-	return os.WriteFile(filename, []byte(config), 0600)
+	dir := filepath.Dir(filename)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(filename)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(config); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filename)
 }
 
 // reloadConfig requests that FRR reloads the configuration file. This is
@@ -404,6 +436,17 @@ func generateAndReloadConfigFile(config *Config) error {
 		level.Error(l).Log("op", "reload", "error", err, "cause", "template", "config", config)
 		return err
 	}
+	// Embed the input stamp and the source revision identities INSIDE the
+	// single reload input (FRR comment lines, ignored by FRR and
+	// frr-reload.py) so the config, its revisions and its publish
+	// identity can never be read as a torn or mismatched set. The stamp
+	// is fresh on every publish - including retries of the same config -
+	// so current proof is withdrawn the moment a new input is published
+	// and only restored when that exact input is fully applied. The
+	// reloader snapshots this file once and feeds the same immutable copy
+	// to both the syntax check and the reload, then records the embedded
+	// stamp and identities only after a fully successful reload.
+	configString = reloader.FormatInputStamp(time.Now().UnixNano()) + reloader.FormatHeader(config.Sources) + configString
 	err = writeConfig(configString, configFileName)
 	if err != nil {
 		level.Error(l).Log("op", "reload", "error", err, "cause", "writeConfig", "config", config)
